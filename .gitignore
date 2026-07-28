@@ -1,0 +1,8 @@
+.env
+sbr.db
+__pycache__/
+*.pyc
+model_cache/
+clients/
+uploads/
+*.log
