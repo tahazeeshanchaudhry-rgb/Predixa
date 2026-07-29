@@ -6,3 +6,12 @@ model_cache/
 clients/
 uploads/
 *.log
+node_modules/
+dist/
+.vs/
+catboost_info/
+*.zip
+forecast*.png
+.pytest_cache/
+htmlcov/
+.coverage
