@@ -1,4 +1,8 @@
-const BASE = 'http://localhost:8000'
+// Configurable via VITE_API_URL at build time (e.g. .env.production),
+// falls back to localhost for local dev. Previously hardcoded, which
+// meant a deployed build could never point at a deployed backend
+// without editing source.
+const BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000'
 
 export const getToken  = ()  => localStorage.getItem('sbr_token')
 export const setToken  = (t) => localStorage.setItem('sbr_token', t)
@@ -43,8 +47,10 @@ export const pollJob   = (id) => req('GET', `/jobs/${id}`)
 export const listJobs  = ()   => req('GET', '/jobs')
 
 // ── Downloads (raw response for blob) ──
-export const downloadFile = async (endpoint, path) => {
-  const res = await fetch(`${BASE}${endpoint}?path=${encodeURIComponent(path)}`,
+// Job-scoped: the server resolves the actual file path from the job's own
+// stored result, so we only ever send a job_id — never a raw filesystem path.
+export const downloadFile = async (endpoint, jobId) => {
+  const res = await fetch(`${BASE}${endpoint}?job_id=${encodeURIComponent(jobId)}`,
     { headers: authH() })
   if (!res.ok) return null
   return res.blob()

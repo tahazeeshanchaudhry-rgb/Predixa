@@ -2,6 +2,8 @@ import logging
 import numpy as np
 import pandas as pd
 
+from feature_engineering import stable_product_id
+
 log = logging.getLogger(__name__)
 
 
@@ -77,17 +79,28 @@ def _update_row(new_row, pred, step, history):
 def _ensemble_predict(ensemble, input_row):
     """
     Run all 3 models and return weighted blended prediction.
+
+    ACCURACY FIX: clipped to >= 0. Demand/sales can never be negative,
+    but nothing stopped the boosting models from extrapolating below
+    zero for slow-moving, declining, or intermittent-demand products —
+    which then silently corrupted Revenue/Profit/Growth_% downstream
+    (e.g. negative predicted demand made "Growth_%" swing wildly and
+    could even flip Decision/Risk labels). This is used both for live
+    forecasting and for accuracy.py's backtests, so backtest metrics
+    also benefit from predictions staying in the physically valid range.
     """
 
     xgb_pred = ensemble['xgb']['model'].predict(input_row)[0]
     lgb_pred = ensemble['lgb']['model'].predict(input_row)[0]
     cat_pred = ensemble['cat']['model'].predict(input_row)[0]
 
-    return (
+    blended = (
         ensemble['xgb']['weight'] * xgb_pred +
         ensemble['lgb']['weight'] * lgb_pred +
         ensemble['cat']['weight'] * cat_pred
     )
+
+    return max(blended, 0.0)
 
 
 # ==========================
@@ -127,9 +140,9 @@ def generate_forecast(
 
         input_row = last_row.drop(columns=['y'])
 
-        pred       = _ensemble_predict(ensemble, input_row)
-        lower_pred = lower_model.predict(input_row)[0]
-        upper_pred = upper_model.predict(input_row)[0]
+        pred       = _ensemble_predict(ensemble, input_row)  # already clipped >= 0
+        lower_pred = max(lower_model.predict(input_row)[0], 0.0)
+        upper_pred = max(upper_model.predict(input_row)[0], 0.0)
 
         future_preds.append(pred)
         lower_preds.append(lower_pred)
@@ -153,7 +166,7 @@ def generate_forecast(
 
         global_row     = feat_df.iloc[-1:].copy()
         global_history = list(series.values)
-        global_row['product_id'] = abs(hash(product)) % 1000
+        global_row['product_id'] = stable_product_id(product)
 
         for step in range(horizon):
 
@@ -165,14 +178,14 @@ def generate_forecast(
 
             row_for_global = row_for_global[global_features]
 
-            g_pred = global_model.predict(row_for_global)[0]
+            g_pred = max(global_model.predict(row_for_global)[0], 0.0)
             global_future_preds.append(g_pred)
 
             new_global_row = global_row.copy()
             new_global_row = _update_row(
                 new_global_row, g_pred, step, global_history
             )
-            new_global_row['product_id'] = abs(hash(product)) % 1000
+            new_global_row['product_id'] = stable_product_id(product)
             global_history.append(g_pred)
             global_row = new_global_row
 
@@ -185,13 +198,34 @@ def generate_forecast(
 
         global_avg = np.mean(global_future_preds)
 
-        if len(series) < 30 or confidence < 0.5:
-            future_avg = global_avg
-        else:
-            future_avg = 0.7 * local_avg + 0.3 * global_avg
+        # ACCURACY FIX: continuous blend weight instead of a hard cutoff.
+        #
+        # The old rule ("if len(series) < 30 or confidence < 0.5: use
+        # 100% global, else use 70% local / 30% global") meant two
+        # products differing by a hair — e.g. confidence 0.49 vs 0.51, or
+        # 29 vs 30 days of history — could get completely different
+        # forecast blends despite being nearly identical. That's a
+        # discontinuity with no basis in the underlying data: confidence
+        # 0.51 isn't meaningfully more trustworthy than 0.49.
+        #
+        # data_factor and confidence_factor each ramp linearly from 0->1
+        # over a window around the old thresholds (confidence 0.3-0.7,
+        # history 0-30 days), and local_weight is their product, capped
+        # at the original 0.7 ceiling. At the extremes this reproduces
+        # the exact old behaviour:
+        #   confidence >= 0.7 and len(series) >= 30  -> 0.7 local / 0.3 global
+        #   confidence <= 0.3 or  len(series) == 0    -> 100% global
+        # In between, the blend now moves smoothly instead of jumping.
+        data_factor       = float(np.clip(len(series) / 30, 0.0, 1.0))
+        confidence_factor = float(np.clip((confidence - 0.3) / 0.4, 0.0, 1.0))
+        local_weight       = 0.7 * data_factor * confidence_factor
+
+        future_avg = local_weight * local_avg + (1 - local_weight) * global_avg
 
     else:
         future_avg = local_avg
+
+    future_avg = max(future_avg, 0.0)
 
     return (
         future_avg,

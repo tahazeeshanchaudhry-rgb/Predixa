@@ -4,6 +4,7 @@ Run with:  streamlit run dashboard.py
 Requires:  pip install streamlit plotly requests
 """
 
+import os
 import time
 import requests
 import streamlit as st
@@ -14,7 +15,9 @@ from datetime import datetime
 # ──────────────────────────────────────────────
 # CONFIG
 # ──────────────────────────────────────────────
-API_URL = "http://localhost:8000"
+# Configurable via SBR_API_URL env var — previously hardcoded, which
+# meant this dashboard could only ever talk to a backend on localhost.
+API_URL = os.getenv("SBR_API_URL", "http://localhost:8000")
 st.set_page_config(
     page_title="Smart Business Report",
     page_icon="📊",
@@ -1257,7 +1260,10 @@ def page_downloads():
             """, unsafe_allow_html=True)
 
             if path:
-                r = api_get(f"{endpoint}?path={path}")
+                # Job-scoped download: the server resolves the real path
+                # from the job's own stored result, so we send job_id
+                # rather than a raw filesystem path (see api.py).
+                r = api_get(f"{endpoint}?job_id={result.get('job_id', '')}")
                 if r and r.status_code == 200:
                     st.download_button(
                         label=f"⬇  Download {label}",

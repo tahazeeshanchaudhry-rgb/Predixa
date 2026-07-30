@@ -1,8 +1,33 @@
+import hashlib
 import logging
 import numpy as np
 import pandas as pd
 
 log = logging.getLogger(__name__)
+
+
+# ==========================
+# STABLE PRODUCT ID
+# ==========================
+
+def stable_product_id(product, mod=1000):
+    """
+    Deterministic integer id for a product name, used as a categorical
+    feature in the pooled global model (model_training.train_global_model,
+    forecasting.generate_forecast).
+
+    Previously this was `abs(hash(product)) % 1000` in three separate
+    places. Python salts str hash() per-process (PYTHONHASHSEED) unless
+    explicitly seeded, so the same product name got a different
+    product_id every time the process restarted — harmless today (the
+    global model is retrained fresh every pipeline run, never cached to
+    disk), but fragile: if the global model is ever cached, or if
+    anyone tries to compare/debug feature values across two runs, the
+    id silently changes underneath them. hashlib is deterministic across
+    processes and platforms, so the same product always maps to the same id.
+    """
+    digest = hashlib.md5(product.encode("utf-8")).hexdigest()
+    return int(digest, 16) % mod
 
 
 # ==========================

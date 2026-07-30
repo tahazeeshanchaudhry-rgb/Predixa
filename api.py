@@ -2,21 +2,16 @@ import os
 import sys
 import uuid
 import logging
+import threading
 import traceback
 from datetime import datetime
+
+from report_utils import setup_logging, sanitize_client_name
 
 # ==========================
 # LOGGING SETUP
 # ==========================
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s  %(levelname)s  %(message)s',
-    datefmt='%Y-%m-%d %H:%M:%S',
-    handlers=[
-        logging.StreamHandler(sys.stdout),
-        logging.FileHandler("api.log", mode='a', encoding='utf-8')
-    ]
-)
+setup_logging("api.log")
 log = logging.getLogger(__name__)
 
 # Load .env file
@@ -28,17 +23,11 @@ from fastapi import FastAPI, UploadFile, File, Form, BackgroundTasks, Depends, H
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
-from openpyxl import load_workbook
-from openpyxl.styles import PatternFill, Font, Alignment
-from openpyxl.utils import get_column_letter
-
 from data_loader import load_data
-from model_training import train_global_model
-from analysis import analyze_products, generate_insights
-from pdf_report import generate_pdf
 from holidays_features import build_holiday_features
 from trends_features import fetch_all_trends
 from model_cache import clear_cache
+from pipeline_core import run_pipeline, validate_price_cost_columns
 
 # Auth + DB
 from auth import get_current_user
@@ -46,7 +35,7 @@ from auth_routes import auth_router
 from db import (
     init_db, create_job, update_job_status,
     complete_job, fail_job, get_job as db_get_job,
-    get_jobs_for_user, get_product_limit,
+    get_jobs_for_user, get_product_limit, user_owns_client,
 )
 
 
@@ -106,92 +95,24 @@ OUTPUT_FOLDER = "clients"
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 os.makedirs(OUTPUT_FOLDER, exist_ok=True)
 
+MAX_UPLOAD_MB       = int(os.getenv("MAX_UPLOAD_MB", "25"))
+MAX_CONCURRENT_JOBS = int(os.getenv("MAX_CONCURRENT_JOBS", "2"))
 
-# ==========================
-# EXCEL FORMATTER
-# ==========================
+# Caps how many pipeline runs (each doing 3x GridSearchCV per product)
+# execute at the same time, regardless of how many jobs are queued.
+# Without this, N concurrent /analyze uploads spawn N full training runs
+# at once with no backpressure, competing for CPU.
+_pipeline_semaphore = threading.Semaphore(MAX_CONCURRENT_JOBS)
 
-def _save_excel(report_df, excel_path):
 
-    report_df.to_excel(excel_path, index=False)
-
-    wb = load_workbook(excel_path)
-    ws = wb.active
-
-    for cell in ws[1]:
-        cell.font      = Font(bold=True, color="FFFFFF")
-        cell.fill      = PatternFill("solid", fgColor="6366F1")
-        cell.alignment = Alignment(horizontal="center")
-
-    ws.freeze_panes = "A2"
-
-    headers = [cell.value for cell in ws[1]]
-
-    def col_idx(name):
-        return headers.index(name) + 1 if name in headers else None
-
-    profit_col   = col_idx("Profit")
-    margin_col   = col_idx("Profit_Margin_%")
-    risk_col     = col_idx("Risk_Level")
-    growth_col   = col_idx("Growth_%")
-    decision_col = col_idx("Decision")
-    naive_col    = col_idx("Model_Beats_Naive")
-
-    green  = PatternFill("solid", fgColor="C8E6C9")
-    red    = PatternFill("solid", fgColor="FFCDD2")
-    yellow = PatternFill("solid", fgColor="FFF9C4")
-    orange = PatternFill("solid", fgColor="FFE0B2")
-
-    for row in ws.iter_rows(min_row=2, max_row=ws.max_row):
-        for cell in row:
-            col = cell.column
-
-            if profit_col and col == profit_col:
-                try:
-                    cell.fill = green if float(cell.value) >= 0 else red
-                except (TypeError, ValueError):
-                    pass
-
-            if margin_col and col == margin_col:
-                try:
-                    v = float(cell.value)
-                    cell.fill = green if v >= 20 else yellow if v >= 10 else red
-                except (TypeError, ValueError):
-                    pass
-
-            if growth_col and col == growth_col:
-                try:
-                    cell.fill = green if float(cell.value) >= 0 else red
-                except (TypeError, ValueError):
-                    pass
-
-            if risk_col and col == risk_col:
-                val = str(cell.value)
-                if val == "HIGH RISK":     cell.fill = red
-                elif val == "MEDIUM RISK": cell.fill = orange
-                elif val == "LOW RISK":    cell.fill = green
-
-            if decision_col and col == decision_col:
-                val = str(cell.value)
-                if val == "RESTOCK MORE":      cell.fill = green
-                elif val == "MAINTAIN":        cell.fill = yellow
-                elif val == "OPTIMIZE":        cell.fill = orange
-                elif val == "STOP / DISCOUNT": cell.fill = red
-
-            if naive_col and col == naive_col:
-                cell.fill = green if str(cell.value) == "True" else red
-
-    for col_cells in ws.columns:
-        max_len    = 0
-        col_letter = get_column_letter(col_cells[0].column)
-        for cell in col_cells:
-            try:
-                max_len = max(max_len, len(str(cell.value)))
-            except Exception:
-                pass
-        ws.column_dimensions[col_letter].width = min(max_len + 4, 40)
-
-    wb.save(excel_path)
+def _list_chart_files(client_folder):
+    """Maps chart filename -> absolute path for every PNG generated for this job."""
+    charts_folder = os.path.join(client_folder, "charts")
+    charts = {}
+    if os.path.isdir(charts_folder):
+        for fname in sorted(os.listdir(charts_folder)):
+            charts[fname] = os.path.join(charts_folder, fname)
+    return charts
 
 
 # ==========================
@@ -215,150 +136,99 @@ def _run_pipeline(
     """
 
     try:
+        with _pipeline_semaphore:
 
-        update_job_status(job_id, 'running')
-        log.info(f"[{job_id}] Pipeline started for client: {client_name}")
+            update_job_status(job_id, 'running')
+            log.info(f"[{job_id}] Pipeline started for client: {client_name}")
 
-        # ==========================
-        # LOAD + VALIDATE
-        # ==========================
-        df       = load_data(saved_path)
-        products = [c for c in df.columns if c.startswith("Product")]
+            # ==========================
+            # LOAD + VALIDATE
+            # ==========================
+            df = load_data(saved_path)
 
-        missing_cols = []
-        for p in products:
-            pid = p.replace("Product", "")
-            if f"Price{pid}" not in df.columns:
-                missing_cols.append(f"Price{pid}")
-            if f"Cost{pid}" not in df.columns:
-                missing_cols.append(f"Cost{pid}")
+            missing_cols = validate_price_cost_columns(df)
+            if missing_cols:
+                fail_job(job_id, f"Missing columns: {missing_cols}")
+                return
 
-        if missing_cols:
-            fail_job(job_id, f"Missing columns: {missing_cols}")
-            return
+            products = [c for c in df.columns if c.startswith("Product")]
 
-        # ==========================
-        # OUTPUT FOLDERS
-        # ==========================
-        safe_name     = client_name.strip().replace(" ", "_")
-        timestamp     = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-        client_folder = os.path.join(OUTPUT_FOLDER, safe_name)
-        os.makedirs(client_folder, exist_ok=True)
+            # ==========================
+            # HOLIDAYS
+            # ==========================
+            holiday_df = None
 
-        shap_folder     = None
-        accuracy_folder = None
-
-        if enable_shap:
-            shap_folder = os.path.join(client_folder, "shap_plots")
-            os.makedirs(shap_folder, exist_ok=True)
-
-        if enable_accuracy:
-            accuracy_folder = os.path.join(client_folder, "accuracy")
-            os.makedirs(accuracy_folder, exist_ok=True)
-
-        # ==========================
-        # CACHE CONTROL
-        # ==========================
-        if force_retrain:
-            clear_cache()
-            log.info(f"[{job_id}] Cache cleared — full retrain.")
-
-        # ==========================
-        # HOLIDAYS
-        # ==========================
-        holiday_df = None
-
-        if country_code.strip():
-            try:
-                holiday_df = build_holiday_features(
-                    df['Date'],
-                    country_code.strip().upper()
-                )
-                log.info(f"[{job_id}] Holiday features ready.")
-            except Exception as e:
-                log.warning(f"[{job_id}] Holidays failed: {e}")
-
-        # ==========================
-        # GOOGLE TRENDS
-        # ==========================
-        trends_data = None
-
-        if trends_keywords.strip():
-            keywords_list = [k.strip() for k in trends_keywords.split(",")]
-            keyword_map   = {}
-            for i, product in enumerate(products):
-                if i < len(keywords_list) and keywords_list[i]:
-                    keyword_map[product] = keywords_list[i]
-            if keyword_map:
+            if country_code.strip():
                 try:
-                    trends_data = fetch_all_trends(df, keyword_map)
-                    log.info(f"[{job_id}] Trends features ready.")
+                    holiday_df = build_holiday_features(
+                        df['Date'],
+                        country_code.strip().upper()
+                    )
+                    log.info(f"[{job_id}] Holiday features ready.")
                 except Exception as e:
-                    log.warning(f"[{job_id}] Trends failed: {e}")
+                    log.warning(f"[{job_id}] Holidays failed: {e}")
 
-        # ==========================
-        # TRAIN + ANALYSE
-        # ==========================
-        global_model, global_features = train_global_model(df)
+            # ==========================
+            # GOOGLE TRENDS
+            # ==========================
+            trends_data = None
 
-        report_df = analyze_products(
-            df,
-            global_model,
-            global_features,
-            holiday_df=holiday_df,
-            trends_data=trends_data,
-            shap_folder=shap_folder,
-            accuracy_folder=accuracy_folder,
-            client_folder=client_folder
-        )
+            if trends_keywords.strip():
+                keywords_list = [k.strip() for k in trends_keywords.split(",")]
+                keyword_map   = {}
+                for i, product in enumerate(products):
+                    if i < len(keywords_list) and keywords_list[i]:
+                        keyword_map[product] = keywords_list[i]
+                if keyword_map:
+                    try:
+                        trends_data = fetch_all_trends(df, keyword_map)
+                        log.info(f"[{job_id}] Trends features ready.")
+                    except Exception as e:
+                        log.warning(f"[{job_id}] Trends failed: {e}")
 
-        insights_df = generate_insights(report_df)
-
-        # ==========================
-        # SAVE OUTPUTS
-        # ==========================
-        excel_path = os.path.join(client_folder, f"report_{timestamp}.xlsx")
-        pdf_path   = os.path.join(client_folder, f"report_{timestamp}.pdf")
-
-        _save_excel(report_df, excel_path)
-
-        generate_pdf(
-            safe_name,
-            report_df,
-            insights_df,
-            "forecast.png",
-            pdf_path,
-            shap_folder=shap_folder,
-            client_folder=client_folder
-        )
-
-        # ==========================
-        # CLEAN RESPONSE
-        # ==========================
-        report_copy = report_df.copy()
-        if 'All_Recommendations' in report_copy.columns:
-            report_copy['All_Recommendations'] = report_copy[
-                'All_Recommendations'
-            ].apply(
-                lambda x: x if isinstance(x, str) else " | ".join(x)
+            # ==========================
+            # TRAIN + ANALYSE + SAVE REPORTS
+            # ==========================
+            result = run_pipeline(
+                df,
+                client_name,
+                holiday_df=holiday_df,
+                trends_data=trends_data,
+                enable_shap=enable_shap,
+                enable_accuracy=enable_accuracy,
+                force_retrain=force_retrain,
+                output_root=OUTPUT_FOLDER,
+                header_color="6366F1",
             )
 
-        report_records = report_copy.where(
-            report_copy.notna(), None
-        ).to_dict(orient="records")
+            # ==========================
+            # CLEAN RESPONSE
+            # ==========================
+            report_copy = result['report_df'].copy()
+            if 'All_Recommendations' in report_copy.columns:
+                report_copy['All_Recommendations'] = report_copy[
+                    'All_Recommendations'
+                ].apply(
+                    lambda x: x if isinstance(x, str) else " | ".join(x)
+                )
 
-        complete_job(job_id, {
-            'client':            safe_name,
-            'timestamp':         timestamp,
-            'products_analyzed': len(report_records),
-            'report':            report_records,
-            'files': {
-                'excel': excel_path,
-                'pdf':   pdf_path,
-            }
-        })
+            report_records = report_copy.where(
+                report_copy.notna(), None
+            ).to_dict(orient="records")
 
-        log.info(f"[{job_id}] Pipeline completed successfully.")
+            complete_job(job_id, {
+                'client':            result['safe_name'],
+                'timestamp':         result['timestamp'],
+                'products_analyzed': len(report_records),
+                'report':            report_records,
+                'files': {
+                    'excel':  result['excel_path'],
+                    'pdf':    result['pdf_path'],
+                    'charts': _list_chart_files(result['client_folder']),
+                }
+            })
+
+            log.info(f"[{job_id}] Pipeline completed successfully.")
 
     except Exception as e:
 
@@ -368,6 +238,34 @@ def _run_pipeline(
     finally:
         if os.path.exists(saved_path):
             os.remove(saved_path)
+
+
+# ==========================
+# OWNERSHIP HELPER (dedupes the job-lookup + access-check
+# that used to be copy-pasted in every /jobs and /download endpoint)
+# ==========================
+
+def _get_owned_job(job_id: str, user: dict):
+    """
+    Looks up a job and verifies it belongs to `user`.
+    Returns (job, None) on success, or (None, JSONResponse) with the
+    404/403 body to return as-is.
+    """
+    job = db_get_job(job_id)
+
+    if job is None:
+        return None, JSONResponse(
+            status_code=404,
+            content={"error": f"Job '{job_id}' not found"}
+        )
+
+    if job.get("user_id") != user["id"]:
+        return None, JSONResponse(
+            status_code=403,
+            content={"error": "Access denied"}
+        )
+
+    return job, None
 
 
 # ==========================
@@ -435,6 +333,12 @@ async def analyze(
     # Read file bytes once
     contents = await file.read()
 
+    if len(contents) > MAX_UPLOAD_MB * 1024 * 1024:
+        raise HTTPException(
+            status_code=413,
+            detail=f"File exceeds the {MAX_UPLOAD_MB}MB upload limit."
+        )
+
     # Check product count against plan limit
     import io
     try:
@@ -464,16 +368,21 @@ async def analyze(
     with open(saved_path, "wb") as f:
         f.write(contents)
 
+    # Sanitize once up-front so the DB record, the output folder, and the
+    # report title all agree on the same name (previously the DB stored
+    # the raw client_name while the folder used a sanitized version).
+    safe_client_name = sanitize_client_name(client_name)
+
     # Create job in DB
     job_id = str(uuid.uuid4())[:12]
-    create_job(job_id, client_name, user["id"])
+    create_job(job_id, safe_client_name, user["id"])
 
     # Run pipeline in background
     background_tasks.add_task(
         _run_pipeline,
         job_id,
         saved_path,
-        client_name,
+        safe_client_name,
         user["id"],
         country_code,
         trends_keywords,
@@ -482,7 +391,7 @@ async def analyze(
         force_retrain
     )
 
-    log.info(f"Job {job_id} queued for client: {client_name} (user={user['username']})")
+    log.info(f"Job {job_id} queued for client: {safe_client_name} (user={user['username']})")
 
     return JSONResponse(
         status_code=202,
@@ -502,20 +411,9 @@ def get_job(job_id: str, user = Depends(get_current_user)):
     Users can only access their own jobs.
     """
 
-    job = db_get_job(job_id)
-
-    if job is None:
-        return JSONResponse(
-            status_code=404,
-            content={"error": f"Job '{job_id}' not found"}
-        )
-
-    # Security: users can only see their own jobs
-    if job.get("user_id") != user["id"]:
-        return JSONResponse(
-            status_code=403,
-            content={"error": "Access denied"}
-        )
+    job, err = _get_owned_job(job_id, user)
+    if err:
+        return err
 
     if job['status'] == 'running':
         return JSONResponse(
@@ -549,10 +447,25 @@ def list_jobs(user = Depends(get_current_user)):
     return get_jobs_for_user(user["id"])
 
 
+# ==========================
+# DOWNLOADS
+# Job-scoped, not path-scoped: the caller supplies a job_id (which
+# /jobs/{job_id} already proved they own), and the server resolves the
+# actual file path from that job's own stored results. This replaces the
+# old `?path=...` contract, which let any authenticated user read any
+# file on disk that the server process could see (IDOR / path traversal).
+# ==========================
+
 @app.get("/download/pdf")
-def download_pdf(path: str, user = Depends(get_current_user)):
-    if not os.path.exists(path):
+def download_pdf(job_id: str, user = Depends(get_current_user)):
+    job, err = _get_owned_job(job_id, user)
+    if err:
+        return err
+
+    path = (job.get("result") or {}).get("files", {}).get("pdf")
+    if not path or not os.path.exists(path):
         return JSONResponse(status_code=404, content={"error": "File not found"})
+
     return FileResponse(
         path,
         media_type="application/pdf",
@@ -561,9 +474,15 @@ def download_pdf(path: str, user = Depends(get_current_user)):
 
 
 @app.get("/download/excel")
-def download_excel(path: str, user = Depends(get_current_user)):
-    if not os.path.exists(path):
+def download_excel(job_id: str, user = Depends(get_current_user)):
+    job, err = _get_owned_job(job_id, user)
+    if err:
+        return err
+
+    path = (job.get("result") or {}).get("files", {}).get("excel")
+    if not path or not os.path.exists(path):
         return JSONResponse(status_code=404, content={"error": "File not found"})
+
     return FileResponse(
         path,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -572,9 +491,19 @@ def download_excel(path: str, user = Depends(get_current_user)):
 
 
 @app.get("/download/chart")
-def download_chart(path: str, user = Depends(get_current_user)):
-    if not os.path.exists(path):
-        return JSONResponse(status_code=404, content={"error": "File not found"})
+def download_chart(job_id: str, name: str, user = Depends(get_current_user)):
+    """`name` must match a chart filename returned in the job's own
+    files.charts map (e.g. from GET /jobs/{job_id}) — arbitrary names
+    are rejected rather than resolved against the filesystem."""
+    job, err = _get_owned_job(job_id, user)
+    if err:
+        return err
+
+    charts = (job.get("result") or {}).get("files", {}).get("charts", {})
+    path = charts.get(name)
+    if not path or not os.path.exists(path):
+        return JSONResponse(status_code=404, content={"error": "Chart not found"})
+
     return FileResponse(
         path,
         media_type="image/png",
@@ -584,23 +513,37 @@ def download_chart(path: str, user = Depends(get_current_user)):
 
 @app.get("/reports/{client_name}")
 def list_reports(client_name: str, user = Depends(get_current_user)):
-    folder = os.path.join(OUTPUT_FOLDER, client_name)
+    """Lists report files for a client — only if the requesting user
+    has at least one job recorded under that client name."""
+
+    safe_name = sanitize_client_name(client_name)
+
+    if not user_owns_client(user["id"], safe_name):
+        return JSONResponse(status_code=403, content={"error": "Access denied"})
+
+    root   = os.path.realpath(OUTPUT_FOLDER)
+    folder = os.path.realpath(os.path.join(OUTPUT_FOLDER, safe_name))
+
+    if not (folder == root or folder.startswith(root + os.sep)):
+        return JSONResponse(status_code=400, content={"error": "Invalid client name"})
+
     if not os.path.exists(folder):
         return JSONResponse(
             status_code=404,
             content={"error": f"No reports found for '{client_name}'"}
         )
+
     files = []
-    for root, dirs, filenames in os.walk(folder):
+    for walk_root, dirs, filenames in os.walk(folder):
         for fname in filenames:
-            full_path = os.path.join(root, fname)
+            full_path = os.path.join(walk_root, fname)
             files.append({
                 "name":    fname,
                 "path":    full_path,
                 "size_kb": round(os.path.getsize(full_path) / 1024, 1)
             })
     return {
-        "client":      client_name,
+        "client":      safe_name,
         "total_files": len(files),
         "files":       files
     }

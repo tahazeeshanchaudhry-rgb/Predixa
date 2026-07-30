@@ -1,3 +1,4 @@
+import os
 import logging
 import numpy as np
 import pandas as pd
@@ -99,14 +100,26 @@ def analyze_products(
         # ==========================
         # MODEL TRAINING / CACHE
         # ==========================
-        cached = load_ensemble(product)
+        feature_columns = X.columns.tolist()
+        cached           = load_ensemble(product)
 
-        if cached is not None and not is_cache_stale(product, df):
+        if cached is not None and not is_cache_stale(product, df, feature_columns=feature_columns):
 
-            # Use fully cached ensemble + quantile models
-            ensemble, lower_model, upper_model = cached
-            log.info(f"Using cached model for {product} — skipping training")
-            r2, rmse, mape = 0.0, 0.0, 0.0
+            # Use fully cached ensemble + quantile models, along with the
+            # real accuracy metrics recorded when they were trained (a
+            # cache hit used to report r2/rmse/mape as 0.0, which forced
+            # Confidence_Score to a fake constant and made every cached
+            # product look artificially "average" regardless of quality).
+            ensemble, lower_model, upper_model, meta = cached
+            cached_metrics = (meta or {}).get("metrics", {})
+            r2   = cached_metrics.get("r2",   0.0)
+            rmse = cached_metrics.get("rmse", 0.0)
+            mape = cached_metrics.get("mape", 0.0)
+
+            log.info(
+                f"Using cached model for {product} — skipping training "
+                f"(cached R2: {round(r2,3)}, MAPE: {round(mape,2)}%)"
+            )
 
         else:
 
@@ -115,8 +128,13 @@ def analyze_products(
             ensemble, r2, rmse, mape     = train_model(X, y)
             lower_model, upper_model     = train_quantile_models(X, y)
 
-            # Save all models to disk for next run
-            save_ensemble(product, ensemble, lower_model, upper_model)
+            # Save all models to disk for next run, along with the metrics
+            # and feature signature so future cache hits stay accurate.
+            save_ensemble(
+                product, ensemble, lower_model, upper_model,
+                metrics={"r2": r2, "rmse": rmse, "mape": mape},
+                feature_columns=feature_columns,
+            )
 
         # ==========================
         # CLAMPED CONFIDENCE SCORE
@@ -394,15 +412,21 @@ def analyze_products(
 
         plt.xticks(rotation=35, fontsize=8)
         plt.tight_layout()
-        # Save to client folder if provided
+
+        # client_folder is always supplied by both entry points (CLI and
+        # API); the root-level fallback only exists for direct/ad-hoc
+        # calls to analyze_products() without one. Previously this wrote
+        # BOTH copies unconditionally, which (a) left stale PNGs in the
+        # project root on every run and (b) raced when two pipeline runs
+        # processed a product with the same name at the same time, since
+        # they'd both write to the same root-level path.
         if client_folder:
             charts_folder = os.path.join(client_folder, "charts")
             os.makedirs(charts_folder, exist_ok=True)
-            chart_client_path = os.path.join(charts_folder, f"forecast_{product}.png")
-            plt.savefig(chart_client_path, dpi=130, bbox_inches='tight')
+            plt.savefig(os.path.join(charts_folder, f"forecast_{product}.png"), dpi=130, bbox_inches='tight')
+        else:
+            plt.savefig(f"forecast_{product}.png", dpi=130, bbox_inches='tight')
 
-        # Also save to root (backwards compatibility)
-        plt.savefig(f"forecast_{product}.png", dpi=130, bbox_inches='tight')
         plt.close()
 
         log.info(f"Individual chart saved for {product}")
@@ -477,14 +501,14 @@ def analyze_products(
             fontsize=14, fontweight='bold', y=1.01
         )
         plt.tight_layout()
-        # Save combined chart to client folder if provided
+
         if client_folder:
             charts_folder = os.path.join(client_folder, "charts")
             os.makedirs(charts_folder, exist_ok=True)
             plt.savefig(os.path.join(charts_folder, "forecast_overview.png"), dpi=130, bbox_inches='tight')
+        else:
+            plt.savefig("forecast.png", dpi=130, bbox_inches='tight')
 
-        # Also save to root (backwards compatibility)
-        plt.savefig("forecast.png", dpi=130, bbox_inches='tight')
         plt.close()
 
         log.info("Combined overview chart saved.")

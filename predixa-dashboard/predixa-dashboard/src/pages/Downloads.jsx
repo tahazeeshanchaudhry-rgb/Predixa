@@ -49,11 +49,11 @@ export default function Downloads() {
     })
   }, [])
 
-  async function download(endpoint, path, filename) {
+  async function download(endpoint, jobId, filename) {
     const key = endpoint
     setLoading(p => ({ ...p, [key]: true }))
     toast('Preparing download…', 'info')
-    const blob = await downloadFile(endpoint, path)
+    const blob = await downloadFile(endpoint, jobId)
     setLoading(p => ({ ...p, [key]: false }))
     if (blob) {
       saveBlob(blob, filename)
@@ -96,7 +96,7 @@ export default function Downloads() {
               <button
                 className="btn btn-primary btn-sm"
                 disabled={!files.pdf || loading['/download/pdf']}
-                onClick={() => download('/download/pdf', files.pdf, files.pdf?.split('/').pop() || 'report.pdf')}
+                onClick={() => download('/download/pdf', jobResult.job_id, files.pdf?.split('/').pop() || 'report.pdf')}
               >
                 {loading['/download/pdf'] ? '⏳ Downloading…' : '⬇ Download PDF'}
               </button>
@@ -123,7 +123,7 @@ export default function Downloads() {
               <button
                 className="btn btn-primary btn-sm"
                 disabled={!files.excel || loading['/download/excel']}
-                onClick={() => download('/download/excel', files.excel, files.excel?.split('/').pop() || 'report.xlsx')}
+                onClick={() => download('/download/excel', jobResult.job_id, files.excel?.split('/').pop() || 'report.xlsx')}
               >
                 {loading['/download/excel'] ? '⏳ Downloading…' : '⬇ Download Excel'}
               </button>

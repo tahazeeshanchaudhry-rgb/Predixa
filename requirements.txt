@@ -18,3 +18,4 @@ statsmodels
 python-jose[cryptography]
 passlib[bcrypt]
 python-dotenv
+pytest

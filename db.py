@@ -177,6 +177,17 @@ def get_jobs_for_user(user_id: int) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def user_owns_client(user_id: int, client_name: str) -> bool:
+    """True if this user has at least one job recorded under client_name.
+    Used to authorize /reports/{client_name} without trusting the caller."""
+    with _conn() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM jobs WHERE user_id = ? AND client = ? LIMIT 1",
+            (user_id, client_name)
+        ).fetchone()
+    return row is not None
+
+
 # ==========================
 # PLAN LIMITS
 # ==========================

@@ -2,6 +2,7 @@ import logging
 import numpy as np
 import pandas as pd
 
+from sklearn.base import clone
 from sklearn.model_selection import TimeSeriesSplit, GridSearchCV
 from sklearn.metrics import (
     r2_score,
@@ -13,7 +14,7 @@ from xgboost  import XGBRegressor
 from lightgbm import LGBMRegressor
 from catboost import CatBoostRegressor
 
-from feature_engineering import create_features
+from feature_engineering import create_features, stable_product_id
 
 log = logging.getLogger(__name__)
 
@@ -153,10 +154,23 @@ def _train_single(base_model, param_grid, X, y, tscv):
         y_train = y.iloc[train_idx]
         y_test  = y.iloc[test_idx]
 
-        # Clone best params for fresh fit
-        fold_model = grid.best_estimator_.__class__(
-            **grid.best_params_
-        )
+        # Fresh, unfitted clone of the best estimator for this fold.
+        #
+        # ACCURACY FIX: this used to be
+        #   grid.best_estimator_.__class__(**grid.best_params_)
+        # which only passes the *searched* hyperparameters (n_estimators,
+        # max_depth, ...) and silently drops every other constructor
+        # argument the model was built with — random_state, verbosity/
+        # silent, etc. So each fold's model was fit with library defaults
+        # for those (e.g. a different/unset random_state per library),
+        # not the same configuration as `grid.best_estimator_`. That made
+        # the reported per-fold R2/RMSE/MAPE a noisy, non-reproducible
+        # estimate of the actual tuned model — and those metrics directly
+        # set the ensemble blend weights (xgb_w/lgb_w/cat_w) and the
+        # client-facing Confidence_Score. sklearn's clone() copies *all*
+        # constructor params, so the fold model now matches
+        # grid.best_estimator_ exactly except for being freshly unfitted.
+        fold_model = clone(grid.best_estimator_)
 
         try:
             fold_model.fit(X_train, y_train)
@@ -311,7 +325,7 @@ def train_global_model(df):
         if len(feat_df) < 10:
             continue
 
-        feat_df['product_id'] = abs(hash(product)) % 1000
+        feat_df['product_id'] = stable_product_id(product)
         global_data.append(feat_df)
 
     if len(global_data) == 0:

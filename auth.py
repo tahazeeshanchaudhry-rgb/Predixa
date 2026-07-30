@@ -11,6 +11,8 @@ Install:
 """
 
 import os
+import secrets
+import logging
 from datetime import datetime, timedelta, timezone
 
 from jose import JWTError, jwt
@@ -19,12 +21,36 @@ from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from pydantic import BaseModel
 
+log = logging.getLogger(__name__)
+
 
 # ==========================
 # CONFIG  (override via env vars in production)
 # ==========================
 
-SECRET_KEY = os.getenv("JWT_SECRET_KEY", "change-this-secret-in-production-min-32-chars")
+ENVIRONMENT = os.getenv("ENVIRONMENT", "development").strip().lower()
+SECRET_KEY  = os.getenv("JWT_SECRET_KEY", "").strip()
+
+if not SECRET_KEY:
+    if ENVIRONMENT == "production":
+        # A hardcoded fallback secret ships in the source code, so anyone
+        # who reads it can forge valid tokens for any user. Refusing to
+        # start is safer than silently running with a known key.
+        raise RuntimeError(
+            "JWT_SECRET_KEY is not set. Refusing to start with "
+            "ENVIRONMENT=production and no signing key — set "
+            "JWT_SECRET_KEY in your environment or .env file."
+        )
+    # Dev convenience: generate a random secret for this process instead
+    # of a hardcoded string. Restarting invalidates existing tokens, but
+    # nothing can forge tokens without reading this process's memory.
+    SECRET_KEY = secrets.token_hex(32)
+    log.warning(
+        "JWT_SECRET_KEY not set — using a random per-process secret "
+        "(all tokens will be invalidated on restart). Set JWT_SECRET_KEY "
+        "before deploying."
+    )
+
 ALGORITHM  = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "60"))
 
