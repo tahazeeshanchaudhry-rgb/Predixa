@@ -15,3 +15,4 @@ forecast*.png
 .pytest_cache/
 htmlcov/
 .coverage
+.claude/settings.local.json

@@ -1,5 +1,5 @@
 """
-auth.py  —  JWT authentication for Smart Business Report API
+auth.py  —  JWT authentication for the Predixa API
 
 Handles:
   - Password hashing   (bcrypt via passlib)

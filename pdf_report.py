@@ -29,7 +29,7 @@ def generate_pdf(
     # TITLE
     # --------------------------------------------------
     elements.append(
-        Paragraph(f"Smart Business Report - {client_name}", styles['Title'])
+        Paragraph(f"Predixa Report - {client_name}", styles['Title'])
     )
     elements.append(Spacer(1, 12))
 

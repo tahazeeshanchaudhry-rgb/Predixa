@@ -1,5 +1,5 @@
 """
-dashboard.py — Smart Business Report | Premium Streamlit Dashboard
+dashboard.py — Predixa | Premium Streamlit Dashboard
 Run with:  streamlit run dashboard.py
 Requires:  pip install streamlit plotly requests
 """
@@ -19,7 +19,7 @@ from datetime import datetime
 # meant this dashboard could only ever talk to a backend on localhost.
 API_URL = os.getenv("SBR_API_URL", "http://localhost:8000")
 st.set_page_config(
-    page_title="Smart Business Report",
+    page_title="Predixa",
     page_icon="📊",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -383,7 +383,7 @@ def render_sidebar():
                         background:linear-gradient(135deg,#F59E0B,#FCD34D);
                         -webkit-background-clip:text;-webkit-text-fill-color:transparent;
                         background-clip:text;margin-bottom:4px'>
-                Smart Business Report
+                Predixa
             </div>
             <div style='font-size:11px;color:#334155;letter-spacing:.08em;text-transform:uppercase'>
                 AI Forecasting Platform
@@ -447,7 +447,7 @@ def page_auth():
         <div style='text-align:center;margin-bottom:32px'>
             <div style='font-size:48px;margin-bottom:12px'>📊</div>
             <div class='sbr-header' style='font-size:2rem;text-align:center'>
-                Smart Business Report
+                Predixa
             </div>
             <div style='color:#334155;font-size:14px;margin-top:6px'>
                 AI-Powered Sales Forecasting Platform

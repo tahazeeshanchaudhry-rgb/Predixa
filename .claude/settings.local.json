@@ -1,8 +1,0 @@
-{
-  "permissions": {
-    "allow": [
-      "Bash(py -3.9 -m pip show pytest)",
-      "Bash(py -3.9 -m pip list)"
-    ]
-  }
-}
