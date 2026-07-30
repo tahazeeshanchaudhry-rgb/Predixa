@@ -1,6 +1,7 @@
 import os
 import sys
 import uuid
+import queue
 import logging
 import threading
 import traceback
@@ -19,7 +20,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 import pandas as pd
-from fastapi import FastAPI, UploadFile, File, Form, BackgroundTasks, Depends, HTTPException
+from fastapi import FastAPI, UploadFile, File, Form, Depends, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -36,6 +37,7 @@ from db import (
     init_db, create_job, update_job_status,
     complete_job, fail_job, get_job as db_get_job,
     get_jobs_for_user, get_product_limit, user_owns_client,
+    reset_job_to_queued, get_recoverable_jobs,
 )
 
 
@@ -65,6 +67,31 @@ app.include_router(auth_router)
 def startup():
     init_db()
     log.info("Database ready.")
+
+    _start_workers()
+
+    # Restart-safe recovery: any job still 'queued' or 'running' when the
+    # process last stopped has its inputs persisted in the DB (see
+    # db.create_job / params_json), so it can be re-enqueued here instead
+    # of silently vanishing. A job whose uploaded file is gone (already
+    # consumed by a run that got far enough to delete it, or the file
+    # was otherwise cleaned up) can't be resumed and is marked failed
+    # instead of hanging in 'queued' forever.
+    recovered = 0
+    for job in get_recoverable_jobs():
+        saved_path = job["params"].get("saved_path")
+        if saved_path and os.path.exists(saved_path):
+            reset_job_to_queued(job["id"])
+            _job_queue.put((job["id"], job["params"]))
+            recovered += 1
+        else:
+            fail_job(
+                job["id"],
+                "Job could not be resumed after a server restart "
+                "(uploaded file no longer available)."
+            )
+    if recovered:
+        log.info(f"Recovered {recovered} job(s) that were queued/running before restart.")
 
 
 # ==========================
@@ -98,11 +125,62 @@ os.makedirs(OUTPUT_FOLDER, exist_ok=True)
 MAX_UPLOAD_MB       = int(os.getenv("MAX_UPLOAD_MB", "25"))
 MAX_CONCURRENT_JOBS = int(os.getenv("MAX_CONCURRENT_JOBS", "2"))
 
-# Caps how many pipeline runs (each doing 3x GridSearchCV per product)
-# execute at the same time, regardless of how many jobs are queued.
-# Without this, N concurrent /analyze uploads spawn N full training runs
-# at once with no backpressure, competing for CPU.
-_pipeline_semaphore = threading.Semaphore(MAX_CONCURRENT_JOBS)
+# ==========================
+# PERSISTENT JOB QUEUE
+# ==========================
+# A bounded pool of MAX_CONCURRENT_JOBS worker threads pulls (job_id,
+# params) off this queue — so at most that many pipeline runs (each
+# doing 3x GridSearchCV per product) ever execute at once, however many
+# jobs are queued. Unlike FastAPI's BackgroundTasks (which just spawns
+# an unbounded threadpool task per request), each job's full input is
+# already persisted to SQLite by create_job() before it's queued, so
+# startup() can re-enqueue anything left queued/running after a restart
+# instead of losing it.
+_job_queue = queue.Queue()
+_workers_started = False
+
+
+def _worker_loop():
+    while True:
+        job_id, params = _job_queue.get()
+        try:
+            _process_job(job_id, params)
+        except Exception:
+            log.exception(f"[{job_id}] Unhandled worker error")
+        finally:
+            _job_queue.task_done()
+
+
+def _start_workers():
+    global _workers_started
+    if _workers_started:
+        return
+    for i in range(MAX_CONCURRENT_JOBS):
+        threading.Thread(
+            target=_worker_loop, daemon=True, name=f"pipeline-worker-{i}"
+        ).start()
+    _workers_started = True
+    log.info(f"Started {MAX_CONCURRENT_JOBS} pipeline worker thread(s).")
+
+
+def _process_job(job_id, params):
+    """Unpacks a queued job's persisted params and runs the pipeline."""
+    saved_path = params.get("saved_path")
+    if not saved_path or not os.path.exists(saved_path):
+        fail_job(job_id, "Uploaded file no longer available.")
+        return
+
+    _run_pipeline(
+        job_id,
+        saved_path,
+        params.get("client_name", ""),
+        params.get("user_id"),
+        params.get("country_code", ""),
+        params.get("trends_keywords", ""),
+        params.get("enable_shap", False),
+        params.get("enable_accuracy", False),
+        params.get("force_retrain", False),
+    )
 
 
 def _list_chart_files(client_folder):
@@ -136,99 +214,97 @@ def _run_pipeline(
     """
 
     try:
-        with _pipeline_semaphore:
+        update_job_status(job_id, 'running')
+        log.info(f"[{job_id}] Pipeline started for client: {client_name}")
 
-            update_job_status(job_id, 'running')
-            log.info(f"[{job_id}] Pipeline started for client: {client_name}")
+        # ==========================
+        # LOAD + VALIDATE
+        # ==========================
+        df = load_data(saved_path)
 
-            # ==========================
-            # LOAD + VALIDATE
-            # ==========================
-            df = load_data(saved_path)
+        missing_cols = validate_price_cost_columns(df)
+        if missing_cols:
+            fail_job(job_id, f"Missing columns: {missing_cols}")
+            return
 
-            missing_cols = validate_price_cost_columns(df)
-            if missing_cols:
-                fail_job(job_id, f"Missing columns: {missing_cols}")
-                return
+        products = [c for c in df.columns if c.startswith("Product")]
 
-            products = [c for c in df.columns if c.startswith("Product")]
+        # ==========================
+        # HOLIDAYS
+        # ==========================
+        holiday_df = None
 
-            # ==========================
-            # HOLIDAYS
-            # ==========================
-            holiday_df = None
+        if country_code.strip():
+            try:
+                holiday_df = build_holiday_features(
+                    df['Date'],
+                    country_code.strip().upper()
+                )
+                log.info(f"[{job_id}] Holiday features ready.")
+            except Exception as e:
+                log.warning(f"[{job_id}] Holidays failed: {e}")
 
-            if country_code.strip():
+        # ==========================
+        # GOOGLE TRENDS
+        # ==========================
+        trends_data = None
+
+        if trends_keywords.strip():
+            keywords_list = [k.strip() for k in trends_keywords.split(",")]
+            keyword_map   = {}
+            for i, product in enumerate(products):
+                if i < len(keywords_list) and keywords_list[i]:
+                    keyword_map[product] = keywords_list[i]
+            if keyword_map:
                 try:
-                    holiday_df = build_holiday_features(
-                        df['Date'],
-                        country_code.strip().upper()
-                    )
-                    log.info(f"[{job_id}] Holiday features ready.")
+                    trends_data = fetch_all_trends(df, keyword_map)
+                    log.info(f"[{job_id}] Trends features ready.")
                 except Exception as e:
-                    log.warning(f"[{job_id}] Holidays failed: {e}")
+                    log.warning(f"[{job_id}] Trends failed: {e}")
 
-            # ==========================
-            # GOOGLE TRENDS
-            # ==========================
-            trends_data = None
+        # ==========================
+        # TRAIN + ANALYSE + SAVE REPORTS
+        # ==========================
+        result = run_pipeline(
+            df,
+            client_name,
+            holiday_df=holiday_df,
+            trends_data=trends_data,
+            enable_shap=enable_shap,
+            enable_accuracy=enable_accuracy,
+            force_retrain=force_retrain,
+            output_root=OUTPUT_FOLDER,
+            header_color="6366F1",
+        )
 
-            if trends_keywords.strip():
-                keywords_list = [k.strip() for k in trends_keywords.split(",")]
-                keyword_map   = {}
-                for i, product in enumerate(products):
-                    if i < len(keywords_list) and keywords_list[i]:
-                        keyword_map[product] = keywords_list[i]
-                if keyword_map:
-                    try:
-                        trends_data = fetch_all_trends(df, keyword_map)
-                        log.info(f"[{job_id}] Trends features ready.")
-                    except Exception as e:
-                        log.warning(f"[{job_id}] Trends failed: {e}")
-
-            # ==========================
-            # TRAIN + ANALYSE + SAVE REPORTS
-            # ==========================
-            result = run_pipeline(
-                df,
-                client_name,
-                holiday_df=holiday_df,
-                trends_data=trends_data,
-                enable_shap=enable_shap,
-                enable_accuracy=enable_accuracy,
-                force_retrain=force_retrain,
-                output_root=OUTPUT_FOLDER,
-                header_color="6366F1",
+        # ==========================
+        # CLEAN RESPONSE
+        # ==========================
+        report_copy = result['report_df'].copy()
+        if 'All_Recommendations' in report_copy.columns:
+            report_copy['All_Recommendations'] = report_copy[
+                'All_Recommendations'
+            ].apply(
+                lambda x: x if isinstance(x, str) else " | ".join(x)
             )
 
-            # ==========================
-            # CLEAN RESPONSE
-            # ==========================
-            report_copy = result['report_df'].copy()
-            if 'All_Recommendations' in report_copy.columns:
-                report_copy['All_Recommendations'] = report_copy[
-                    'All_Recommendations'
-                ].apply(
-                    lambda x: x if isinstance(x, str) else " | ".join(x)
-                )
+        report_records = report_copy.where(
+            report_copy.notna(), None
+        ).to_dict(orient="records")
 
-            report_records = report_copy.where(
-                report_copy.notna(), None
-            ).to_dict(orient="records")
+        complete_job(job_id, {
+            'client':            result['safe_name'],
+            'timestamp':         result['timestamp'],
+            'products_analyzed': len(report_records),
+            'report':            report_records,
+            'files': {
+                'excel':  result['excel_path'],
+                'pdf':    result['pdf_path'],
+                'charts': _list_chart_files(result['client_folder']),
+            }
+        })
 
-            complete_job(job_id, {
-                'client':            result['safe_name'],
-                'timestamp':         result['timestamp'],
-                'products_analyzed': len(report_records),
-                'report':            report_records,
-                'files': {
-                    'excel':  result['excel_path'],
-                    'pdf':    result['pdf_path'],
-                    'charts': _list_chart_files(result['client_folder']),
-                }
-            })
-
-            log.info(f"[{job_id}] Pipeline completed successfully.")
+        log.info(f"[{job_id}] Pipeline completed successfully.")
 
     except Exception as e:
 
@@ -308,7 +384,6 @@ def api_status():
 
 @app.post("/analyze", status_code=202)
 async def analyze(
-    background_tasks: BackgroundTasks,
     file:             UploadFile = File(...,
                       description="CSV or Excel sales file"),
     client_name:      str = Form(...,
@@ -373,23 +448,26 @@ async def analyze(
     # the raw client_name while the folder used a sanitized version).
     safe_client_name = sanitize_client_name(client_name)
 
+    # Every input the pipeline needs is persisted with the job (not just
+    # held in memory), so it can be replayed by startup() if the process
+    # restarts before a worker gets to it.
+    params = {
+        "saved_path":      saved_path,
+        "client_name":     safe_client_name,
+        "user_id":         user["id"],
+        "country_code":    country_code,
+        "trends_keywords": trends_keywords,
+        "enable_shap":     enable_shap,
+        "enable_accuracy": enable_accuracy,
+        "force_retrain":   force_retrain,
+    }
+
     # Create job in DB
     job_id = str(uuid.uuid4())[:12]
-    create_job(job_id, safe_client_name, user["id"])
+    create_job(job_id, safe_client_name, user["id"], params=params)
 
-    # Run pipeline in background
-    background_tasks.add_task(
-        _run_pipeline,
-        job_id,
-        saved_path,
-        safe_client_name,
-        user["id"],
-        country_code,
-        trends_keywords,
-        enable_shap,
-        enable_accuracy,
-        force_retrain
-    )
+    # Hand off to the worker pool (see _start_workers / _worker_loop)
+    _job_queue.put((job_id, params))
 
     log.info(f"Job {job_id} queued for client: {safe_client_name} (user={user['username']})")
 

@@ -448,7 +448,17 @@ def analyze_products(
             sharex=False
         )
 
-        axes_flat = axes.flatten() if n_products > 1 else [axes]
+        # BUG FIX: cols is hardcoded to 2, so plt.subplots(rows, 2, ...)
+        # ALWAYS returns a numpy array of Axes (never a bare Axes scalar),
+        # even for a single product (rows=1, cols=2 -> shape (2,)). The
+        # old "axes.flatten() if n_products > 1 else [axes]" wrapped that
+        # *array* in a list for the n_products==1 case instead of
+        # flattening it, so axes_flat[0] was a length-2 ndarray rather
+        # than an Axes — every ax.plot() call below crashed with
+        # "'numpy.ndarray' object has no attribute 'plot'" for any
+        # client with exactly one product. np.atleast_1d + flatten
+        # handles every case uniformly.
+        axes_flat = np.atleast_1d(axes).flatten()
 
         for idx, (product, data) in enumerate(forecast_lines.items()):
 

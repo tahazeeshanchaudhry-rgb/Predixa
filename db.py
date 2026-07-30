@@ -68,6 +68,16 @@ def init_db():
             CREATE INDEX IF NOT EXISTS idx_jobs_user ON jobs(user_id);
             CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
         """)
+
+        # Migration: older databases (created before the persistent job
+        # queue) won't have this column yet. It stores the pipeline's
+        # input params (upload path, client name, flags) as JSON, so a
+        # queued or interrupted job can be re-run after a server
+        # restart instead of being silently lost.
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()]
+        if "params_json" not in cols:
+            conn.execute("ALTER TABLE jobs ADD COLUMN params_json TEXT")
+            log.info("Migrated jobs table: added params_json column.")
     log.info(f"Database initialised at {DB_PATH}")
 
 
@@ -118,13 +128,23 @@ def get_user_by_id(user_id: int):
 # JOB CRUD
 # ==========================
 
-def create_job(job_id: str, client: str, user_id: int):
-    """Insert a new job with status='queued'."""
+def create_job(job_id: str, client: str, user_id: int, params: dict = None):
+    """
+    Insert a new job with status='queued'.
+
+    `params` is the full set of pipeline inputs (uploaded file path,
+    client name, country code, trends keywords, flags) stored as JSON.
+    Persisting them here — rather than only holding them in the
+    process's in-memory queue — is what lets get_recoverable_jobs()
+    re-run a job that was still queued/running when the server stopped,
+    instead of it being silently lost.
+    """
     now = datetime.utcnow().isoformat()
     with _conn() as conn:
         conn.execute(
-            "INSERT INTO jobs (id, client, user_id, status, created_at) VALUES (?, ?, ?, 'queued', ?)",
-            (job_id, client, user_id, now)
+            "INSERT INTO jobs (id, client, user_id, status, created_at, params_json) "
+            "VALUES (?, ?, ?, 'queued', ?, ?)",
+            (job_id, client, user_id, now, json.dumps(params or {}))
         )
 
 
@@ -132,6 +152,33 @@ def update_job_status(job_id: str, status: str):
     """Set status to 'running' or 'failed'."""
     with _conn() as conn:
         conn.execute("UPDATE jobs SET status = ? WHERE id = ?", (status, job_id))
+
+
+def reset_job_to_queued(job_id: str):
+    """Used during startup recovery to put an orphaned 'running' job
+    back into 'queued' before re-enqueueing it."""
+    with _conn() as conn:
+        conn.execute("UPDATE jobs SET status = 'queued' WHERE id = ?", (job_id,))
+
+
+def get_recoverable_jobs() -> list[dict]:
+    """
+    Jobs that were still 'queued' or 'running' the last time the process
+    stopped — candidates for re-enqueueing on startup. Returns each job's
+    id plus its stored input params (parsed from JSON).
+    """
+    with _conn() as conn:
+        rows = conn.execute(
+            "SELECT id, params_json FROM jobs WHERE status IN ('queued', 'running')"
+        ).fetchall()
+
+    jobs = []
+    for row in rows:
+        d = dict(row)
+        raw = d.pop("params_json", None)
+        d["params"] = json.loads(raw) if raw else {}
+        jobs.append(d)
+    return jobs
 
 
 def complete_job(job_id: str, result: dict):

@@ -122,6 +122,91 @@ def _get_cv_splits(n_rows):
 
 
 # ==========================
+# EARLY-STOPPED FINAL FIT
+# ==========================
+
+def _fit_with_early_stopping(best_estimator, X, y, validation_fraction=0.15,
+                              min_train_rows=20, stopping_rounds=20):
+    """
+    Refits the grid-search winner using early stopping against a
+    chronological holdout tail, instead of just training for whatever
+    n_estimators GridSearchCV happened to pick.
+
+    GridSearchCV only chooses n_estimators from a handful of discrete
+    grid values (e.g. [200, 400] for larger datasets) — it can't find an
+    optimum in between, and always trains for the full count with no
+    signal for when the model starts overfitting. Early stopping uses a
+    real validation slice to find the actual best round count, then
+    refits on 100% of the data at that round count so the deployed model
+    still benefits from every row (not just the rows used to find the
+    stopping point).
+
+    Falls back to a plain full-data fit — the original behaviour — if
+    there isn't enough data for a meaningful holdout, or if anything
+    about the early-stopping call fails (e.g. a model type this doesn't
+    know how to early-stop).
+    """
+
+    def _plain_fit():
+        m = clone(best_estimator)
+        m.fit(X, y)
+        return m
+
+    n_valid = max(int(len(X) * validation_fraction), 5)
+    if len(X) - n_valid < min_train_rows:
+        return _plain_fit()
+
+    X_train, X_valid = X.iloc[:-n_valid], X.iloc[-n_valid:]
+    y_train, y_valid = y.iloc[:-n_valid], y.iloc[-n_valid:]
+
+    probe = clone(best_estimator)
+
+    try:
+        if isinstance(probe, XGBRegressor):
+            probe.set_params(early_stopping_rounds=stopping_rounds)
+            probe.fit(X_train, y_train, eval_set=[(X_valid, y_valid)], verbose=False)
+            best_rounds = probe.best_iteration + 1
+
+        elif isinstance(probe, LGBMRegressor):
+            import lightgbm as lgb
+            probe.fit(
+                X_train, y_train,
+                eval_set=[(X_valid, y_valid)],
+                callbacks=[lgb.early_stopping(stopping_rounds, verbose=False)],
+            )
+            best_rounds = probe.best_iteration_
+
+        elif isinstance(probe, CatBoostRegressor):
+            probe.fit(
+                X_train, y_train,
+                eval_set=(X_valid, y_valid),
+                early_stopping_rounds=stopping_rounds,
+                verbose=False,
+            )
+            best_rounds = probe.get_best_iteration() + 1
+
+        else:
+            return _plain_fit()
+
+    except Exception as e:
+        log.warning(f"Early stopping failed ({type(probe).__name__}: {e}); using full-data fit.")
+        return _plain_fit()
+
+    if not best_rounds or best_rounds <= 0:
+        return _plain_fit()
+
+    round_param = "n_estimators" if hasattr(best_estimator, "n_estimators") else "iterations"
+    final_model = clone(best_estimator)
+    try:
+        final_model.set_params(**{round_param: int(best_rounds)})
+    except Exception:
+        pass
+
+    final_model.fit(X, y)
+    return final_model
+
+
+# ==========================
 # TRAIN SINGLE MODEL
 # ==========================
 
@@ -129,7 +214,7 @@ def _train_single(base_model, param_grid, X, y, tscv):
     """
     Grid search CV for one model.
     Returns (best_estimator, r2, rmse, mape).
-    Fits the best model once on full data at the end.
+    Fits the best model once on full data (with early stopping) at the end.
     """
 
     grid = GridSearchCV(
@@ -142,7 +227,7 @@ def _train_single(base_model, param_grid, X, y, tscv):
     )
 
     grid.fit(X, y)
-    model = grid.best_estimator_
+    model = _fit_with_early_stopping(grid.best_estimator_, X, y)
 
     # Evaluate using CV folds
     r2_list, rmse_list, mape_list = [], [], []
@@ -154,29 +239,18 @@ def _train_single(base_model, param_grid, X, y, tscv):
         y_train = y.iloc[train_idx]
         y_test  = y.iloc[test_idx]
 
-        # Fresh, unfitted clone of the best estimator for this fold.
-        #
-        # ACCURACY FIX: this used to be
-        #   grid.best_estimator_.__class__(**grid.best_params_)
-        # which only passes the *searched* hyperparameters (n_estimators,
-        # max_depth, ...) and silently drops every other constructor
-        # argument the model was built with — random_state, verbosity/
-        # silent, etc. So each fold's model was fit with library defaults
-        # for those (e.g. a different/unset random_state per library),
-        # not the same configuration as `grid.best_estimator_`. That made
-        # the reported per-fold R2/RMSE/MAPE a noisy, non-reproducible
-        # estimate of the actual tuned model — and those metrics directly
-        # set the ensemble blend weights (xgb_w/lgb_w/cat_w) and the
-        # client-facing Confidence_Score. sklearn's clone() copies *all*
-        # constructor params, so the fold model now matches
-        # grid.best_estimator_ exactly except for being freshly unfitted.
-        fold_model = clone(grid.best_estimator_)
-
-        try:
-            fold_model.fit(X_train, y_train)
-        except Exception:
-            fold_model = grid.best_estimator_
-            fold_model.fit(X_train, y_train)
+        # Fit this fold's model the *same way* the deployed model is fit
+        # (_fit_with_early_stopping, using sklearn.clone() internally so
+        # every constructor param — random_state, verbosity/silent, etc.
+        # — matches grid.best_estimator_, not just the searched
+        # hyperparameters). Using the identical fitting procedure here
+        # and for `model` above matters because these fold metrics
+        # directly set the ensemble blend weights (xgb_w/lgb_w/cat_w) and
+        # the client-facing Confidence_Score — if folds were evaluated
+        # with a different fitting procedure than the deployed model
+        # actually uses, those numbers would describe a model that isn't
+        # the one making predictions.
+        fold_model = _fit_with_early_stopping(grid.best_estimator_, X_train, y_train)
 
         y_pred = fold_model.predict(X_test)
 

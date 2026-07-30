@@ -30,6 +30,18 @@ def setup_logging(log_file: str) -> None:
     Every module keeps calling `logging.getLogger(__name__)` as before —
     this just wires up the handlers those loggers propagate to.
     """
+    # Windows consoles often default stdout to a legacy codepage (cp1252)
+    # that can't encode characters used elsewhere in log messages (e.g.
+    # the '→' in model_training.py's "XGB → R2: ..."), which raised a
+    # non-fatal but noisy UnicodeEncodeError/"--- Logging error ---" on
+    # every such line. Reconfiguring stdout to UTF-8 fixes it without
+    # touching every log message; falls back silently if stdout doesn't
+    # support reconfigure (e.g. fully redirected/non-interactive).
+    try:
+        sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+    except (AttributeError, ValueError):
+        pass
+
     logging.basicConfig(
         level=logging.INFO,
         format='%(asctime)s  %(levelname)s  %(message)s',
